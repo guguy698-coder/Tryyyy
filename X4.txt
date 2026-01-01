@@ -1,0 +1,1589 @@
+--[[ 
+    Title: 999ตัวตึง | ULTIMATE V4 FIXED (API Least Pick + Wrong Word Detection + Safe File Write)
+    Author: 999ตัวตึง (Special Slim Pro)
+    ▢ Fix: API Least Pick Mode ทำงานได้ถูกต้อง
+    ▢ Fix: บันทึกคำผิดทำงานได้ปกติ พร้อมระบบ Fallback
+    ▢ Fix: เช็ค writefile ก่อนใช้งาน
+    ▢ Feature: ระบบบันทึกข้อมูล Workspace + ReplicatedStorage
+]]
+
+--------------------------------------------------------------
+-- SYSTEM SERVICES
+--------------------------------------------------------------
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local CoreGui = game:GetService("CoreGui")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LocalPlayer = Players.LocalPlayer
+
+local Rayfield = loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
+
+--------------------------------------------------------------
+-- FILE SYSTEM CHECK
+--------------------------------------------------------------
+local canWriteFiles = false
+local canReadFiles = false
+
+if writefile then
+    canWriteFiles = true
+    print("✅ writefile รองรับ")
+else
+    warn("❌ writefile ใช้งานไม่ได้บน Executor นี้")
+end
+
+if readfile then
+    canReadFiles = true
+    print("✅ readfile รองรับ")
+else
+    warn("❌ readfile ใช้งานไม่ได้บน Executor นี้")
+end
+
+--------------------------------------------------------------
+-- SYSTEM VARS
+--------------------------------------------------------------
+local WordDatabase = {}
+local isDBLoaded = false
+local isProcessing = false
+local lastTypedLength = 0
+
+-- User config (persist)
+local UserConfig = {
+    baseTypeSpeed = 0.08,
+    deleteSpeed = 0.05,
+    maxLength = 12,
+    SearchMode = "database",
+    apiLeastPickMode = false,
+    apiLeastPickMinLen = 0,
+    MobileBtnToggle = false,
+    UndoLiquidBtnToggle = false,
+    ApiWordListUIToggle = false,
+    WrongWordListUIToggle = false,
+    PCEmulatorToggle = false,
+    AntiIdle = false,
+}
+local configFile = "999SolverConfig/last_user_config.json"
+
+local function SaveUserConfig()
+    if not canWriteFiles then return end
+    pcall(function()
+        writefile(configFile, HttpService:JSONEncode(UserConfig))
+    end)
+end
+
+local function LoadUserConfig()
+    if not canReadFiles then return end
+    pcall(function()
+        if isfile(configFile) then
+            local js = readfile(configFile)
+            local data = HttpService:JSONDecode(js)
+            for k,v in pairs(data) do UserConfig[k] = v end
+        end
+    end)
+end
+
+-- Load config at start
+LoadUserConfig()
+
+local baseTypeSpeed = UserConfig.baseTypeSpeed or 0.08
+local deleteSpeed = UserConfig.deleteSpeed or 0.05
+local maxLength = UserConfig.maxLength or 12
+local SearchMode = UserConfig.SearchMode or "database"
+local apiLeastPickMode = UserConfig.apiLeastPickMode or false
+local apiLeastPickMinLen = UserConfig.apiLeastPickMinLen or 0
+
+local apiAttemptCount = 0
+local maxAPIAttempts = 3
+local lastAPIWords = {}
+local usedAPIWords = {}
+local isAutoPlayActive = false
+local autoPlayConnection = nil
+local lastDetectedPlayer = ""
+local isWaitingForOtherPlayer = false
+local isAntiIdleActive = false
+local antiIdleHeartbeat = nil
+local isPCEmulatorActive = false
+local oldMetaIndex = nil
+local usedWordsHistory = {}
+local preDetectionConnection = nil
+local lastPreDetectedWord = ""
+
+-- Wrong Words
+local wrongWords = {}
+local wrongWordsStack = {}
+local deltaWorkspaceFolder = nil
+local wrongWordMaxShow = 40
+local lastTypedOrSentWord = nil
+local lastTypedOrSentWordTime = 0
+local lastErrorNotifyTime = 0
+
+-- UI state vars
+local apiWordListGui = nil
+local showApiWordList = UserConfig.ApiWordListUIToggle or false
+local wrongWordListGui = nil
+local showWrongWordList = UserConfig.WrongWordListUIToggle or false
+
+--------------------------------------------------------------
+-- 🌟 VERB ASSIST FAILBACK
+--------------------------------------------------------------
+local VerbFallbackList = {
+    "run","walk","play","read","jump","cry","sing","draw","call","wait",
+    "fail","kick","type","quit","try","test","meet","care","talk","end",
+    "grow","vote","join","move","sit","send","turn","miss","stop","need"
+}
+
+local function FindSuitableVerb(prefix)
+    for _,v in ipairs(VerbFallbackList) do
+        if #v >= 4 and #v <= maxLength and v:sub(1,#prefix) == prefix then
+            if not usedWordsHistory[v:lower()] then
+                return v:lower()
+            end
+        end
+    end
+    return nil
+end
+
+--------------------------------------------------------------
+-- ANTI-DUPLICATE
+--------------------------------------------------------------
+local function IsWordUsed(word)
+    return usedWordsHistory[word:lower()] == true
+end
+
+local function MarkWordAsUsed(word)
+    usedWordsHistory[word:lower()] = true
+end
+
+local function ResetUsedWords()
+    usedWordsHistory = {}
+    usedAPIWords = {}
+    lastPreDetectedWord = ""
+    Rayfield:Notify({
+        Title = "รีเซ็ตสำเร็จ! 🔄",
+        Content = "ล้างประวัติคำที่เคยใช้แล้ว",
+        Duration = 3,
+        Image = 4483362458,
+    })
+end
+
+local function GetUsedWordsCount()
+    local count = 0
+    for _ in pairs(usedWordsHistory) do count = count + 1 end
+    return count
+end
+
+--------------------------------------------------------------
+-- WRONG WORDS (workspace/undo/notify) - FIXED VERSION
+--------------------------------------------------------------
+local function getDeltaWorkspaceFolder()
+    if not deltaWorkspaceFolder or not deltaWorkspaceFolder.Parent then
+        local name = "999ตัวตึง_WrongWords"
+        deltaWorkspaceFolder = Workspace:FindFirstChild(name)
+        if not deltaWorkspaceFolder then
+            deltaWorkspaceFolder = Instance.new("Folder")
+            deltaWorkspaceFolder.Name = name
+            deltaWorkspaceFolder.Parent = Workspace
+        end
+    end
+    return deltaWorkspaceFolder
+end
+
+local function SaveWrongWordToWorkspace(word)
+    pcall(function()
+        local folder = getDeltaWorkspaceFolder()
+        if not folder:FindFirstChild(word) then
+            local inst = Instance.new("StringValue")
+            inst.Name = word
+            inst.Value = word
+            inst.Parent = folder
+        end
+    end)
+end
+
+local function LoadWrongWordsFromWorkspace()
+    pcall(function()
+        local folder = getDeltaWorkspaceFolder()
+        wrongWords = {}
+        for _, val in ipairs(folder:GetChildren()) do
+            if val:IsA("StringValue") then
+                wrongWords[val.Name] = true
+            end
+        end
+        if showWrongWordList then UpdateWrongWordListGui() end
+    end)
+end
+
+local function MarkWordAsWrong(word)
+    if not wrongWords[word] and word and #word > 0 then
+        wrongWords[word] = true
+        table.insert(wrongWordsStack, word)
+        SaveWrongWordToWorkspace(word)
+        if showWrongWordList then UpdateWrongWordListGui() end
+    end
+end
+
+local function UndoLastWrongWord()
+    if #wrongWordsStack > 0 then
+        local word = table.remove(wrongWordsStack)
+        wrongWords[word] = nil
+        pcall(function()
+            local folder = getDeltaWorkspaceFolder()
+            local inst = folder:FindFirstChild(word)
+            if inst then inst:Destroy() end
+        end)
+        Rayfield:Notify({
+            Title = "Undo สำเร็จ!",
+            Content = "ลบการเพิ่มคำผิด: "..(word or ""),
+            Duration = 2,
+        })
+        if showWrongWordList then UpdateWrongWordListGui() end
+    else
+        Rayfield:Notify({
+            Title = "Undo ไม่สำเร็จ",
+            Content = "ไม่มีคำผิดใน Stack",
+            Duration = 2,
+        })
+    end
+end
+
+local function GetWrongWordsCount()
+    local c = 0
+    for k,_ in pairs(wrongWords) do c = c + 1 end
+    return c
+end
+
+local function IsWordWrong(word)
+    return wrongWords[word] == true
+end
+
+LoadWrongWordsFromWorkspace()
+
+--------------------------------------------------------------
+-- PRE-TURN DETECTION
+--------------------------------------------------------------
+local function StartPreTurnDetection()
+    if preDetectionConnection then return end
+    preDetectionConnection = RunService.Heartbeat:Connect(function()
+        if not isAutoPlayActive then return end
+        local isMyTurn, turnText = checkIfMyTurn()
+        if not isMyTurn then
+            task.wait(0.4)
+            local extracted = extractWordFromGame()
+            if extracted and #extracted > 0 and extracted ~= lastPreDetectedWord then
+                lastPreDetectedWord = extracted
+                MarkWordAsUsed(extracted)
+                Rayfield:Notify({
+                    Title = "🔍 ตรวจจับคำล่วงหน้า",
+                    Content = "คำ: " .. extracted:upper() .. "\nบันทึกแล้ว จะไม่ใช้ซ้ำ",
+                    Duration = 2,
+                })
+            end
+        end
+    end)
+end
+
+local function StopPreTurnDetection()
+    if preDetectionConnection then
+        preDetectionConnection:Disconnect()
+        preDetectionConnection = nil
+    end
+end
+
+--------------------------------------------------------------
+-- API SYSTEM (Datamuse) - FIXED LEAST PICK
+--------------------------------------------------------------
+local function FetchWordsFromAPI(prefix)
+    if not prefix or #prefix == 0 then return nil end
+    local url = "https://api.datamuse.com/words?sp=" .. prefix .. "*&max=20"
+    local success, response = pcall(function()
+        return game:HttpGet(url)
+    end)
+    if success then
+        local data = HttpService:JSONDecode(response)
+        local words = {}
+        for _, wordData in ipairs(data) do
+            if wordData.word and #wordData.word <= maxLength then
+                local word = wordData.word:lower()
+                if not IsWordUsed(word) and not IsWordWrong(word) then
+                    table.insert(words, word)
+                end
+            end
+        end
+        lastAPIWords = words
+        if showApiWordList then UpdateApiWordListGui(words) end
+        return words
+    else
+        if showApiWordList then UpdateApiWordListGui({}) end
+        return nil
+    end
+end
+
+-- FIXED: API Least Pick Mode
+local function GetUnusedAPIWord()
+    if not lastAPIWords or #lastAPIWords == 0 then return nil end
+    
+    if apiLeastPickMode then
+        local shortest = nil
+        local shortestLen = 9999
+        local minLen = tonumber(apiLeastPickMinLen) or 0
+        
+        for _, word in ipairs(lastAPIWords) do
+            if not usedAPIWords[word] and not IsWordUsed(word) and not IsWordWrong(word) then
+                if #word >= minLen then
+                    if #word < shortestLen then
+                        shortest = word
+                        shortestLen = #word
+                    end
+                end
+            end
+        end
+        
+        if shortest then
+            usedAPIWords[shortest] = true
+            return shortest
+        end
+        return nil
+    else
+        -- โหมดปกติ: เลือกคำแรก
+        for _, word in ipairs(lastAPIWords) do
+            if not usedAPIWords[word] and not IsWordUsed(word) and not IsWordWrong(word) then
+                usedAPIWords[word] = true
+                return word
+            end
+        end
+        return nil
+    end
+end
+
+--------------------------------------------------------------
+-- DATABASE SEARCH
+--------------------------------------------------------------
+local function findWordFromDatabase(prefix)
+    local candidates = {}
+    for _, word in ipairs(WordDatabase) do
+        if #word >= 4 and #word <= maxLength and word:sub(1, #prefix) == prefix then
+            if not IsWordUsed(word) and not IsWordWrong(word) then
+                table.insert(candidates, word)
+                if #candidates >= 50 then break end
+            end
+        end
+    end
+    return #candidates > 0 and candidates[math.random(1, #candidates)] or nil
+end
+
+--------------------------------------------------------------
+-- GAME LOGIC
+--------------------------------------------------------------
+local function extractWordFromGame()
+    local inGame = LocalPlayer.PlayerGui:FindFirstChild("InGame")
+    if not inGame then return nil end
+    local frame = inGame:FindFirstChild("Frame")
+    if not frame then return nil end
+    local currentWordFolder = frame:FindFirstChild("CurrentWord")
+    if not currentWordFolder then return nil end
+
+    local letters = {}
+    for _, child in pairs(currentWordFolder:GetChildren()) do
+        local num = tonumber(child.Name)
+        if num then
+            local letter = child:FindFirstChild("Letter")
+            if letter and letter:IsA("TextLabel") then
+                letters[num] = letter.Text
+            end
+        end
+    end
+
+    local sortedLetters = {}
+    for i = 1, 20 do
+        if letters[i] then table.insert(sortedLetters, letters[i]) end
+    end
+    local word = table.concat(sortedLetters, ""):lower()
+    return word
+end
+
+function checkIfMyTurn()
+    local success, result = pcall(function()
+        local inGame = LocalPlayer.PlayerGui:FindFirstChild("InGame")
+        if inGame then
+            local frame = inGame:FindFirstChild("Frame")
+            if frame then
+                local typeObj = frame:FindFirstChild("Type")
+                if typeObj and (typeObj:IsA("TextLabel") or typeObj:IsA("TextBox") or typeObj:IsA("TextButton")) then
+                    local text = typeObj.Text
+                    if text:find(LocalPlayer.Name) then
+                        return true, text
+                    end
+                end
+            end
+        end
+        return false, ""
+    end)
+    if success then return result end
+    return false, ""
+end
+
+local function findWord(prefix)
+    if SearchMode == "api" then
+        local unusedWord = GetUnusedAPIWord()
+        if unusedWord then
+            return unusedWord, "api"
+        end
+        if apiAttemptCount >= maxAPIAttempts then
+            local dbWord = findWordFromDatabase(prefix)
+            if dbWord then return dbWord, "database_fallback" end
+            local verbWord = FindSuitableVerb(prefix)
+            if verbWord then return verbWord, "verb_fallback" end
+        end
+        return nil, nil
+    else
+        local dbWord = findWordFromDatabase(prefix)
+        if dbWord then return dbWord, "database" end
+        local verbWord = FindSuitableVerb(prefix)
+        if verbWord then return verbWord, "verb_fallback" end
+        return nil, nil
+    end
+end
+
+local function getRandomDelay(baseSpeed)
+    return math.max(0.008, baseSpeed * (0.5 + math.random() * 1))
+end
+
+local function deleteAllText()
+    local deleteCount = math.max(lastTypedLength, 5)
+    for i = 1, deleteCount do
+        pcall(function()
+            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Backspace, false, game)
+            task.wait(0.01)
+            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Backspace, false, game)
+        end)
+        task.wait(getRandomDelay(deleteSpeed))
+    end
+    lastTypedLength = 0
+end
+
+local function autoType(prefix, fullWord, isAutoMode, source)
+    local remaining = fullWord:sub(#prefix + 1)
+    lastTypedLength = #fullWord
+    MarkWordAsUsed(fullWord)
+    lastTypedOrSentWord = fullWord
+    lastTypedOrSentWordTime = tick()
+    
+    task.spawn(function()
+        for i = 1, #remaining do
+            local char = remaining:sub(i,i):upper()
+            pcall(function()
+                VirtualInputManager:SendKeyEvent(true, Enum.KeyCode[char], false, game)
+                task.wait(0.01)
+                VirtualInputManager:SendKeyEvent(false, Enum.KeyCode[char], false, game)
+            end)
+            task.wait(getRandomDelay(baseTypeSpeed))
+        end
+        
+        task.wait(getRandomDelay(0.1))
+        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Return, false, game)
+        task.wait(0.03)
+        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Return, false, game)
+        
+        lastTypedOrSentWord = fullWord
+        lastTypedOrSentWordTime = tick()
+
+        local badge = ({api="🌐", database_fallback="💾", verb_fallback="⚡", database="📚"})[source or ""] or ""
+        local srcName = ({api="API (Datamuse)", database_fallback="Database (Fallback)", verb_fallback="VERB Smart", database="Database"})[source or ""] or "?"
+        
+        Rayfield:Notify({
+            Title = "พิมพ์สำเร็จ! " .. badge,
+            Content = string.format("คำ: %s\nที่มา: %s\nความยาว: %d ตัวอักษร\n✨ ใช้ไปแล้ว: %d คำ",
+                fullWord:upper(), srcName, #fullWord, GetUsedWordsCount()),
+            Duration = 3,
+            Image = 4483362458,
+        })
+
+        if isAutoMode then
+            task.wait(1)
+            local stillMyTurn, _ = checkIfMyTurn()
+            if stillMyTurn then
+                apiAttemptCount = apiAttemptCount + 1
+                if apiAttemptCount >= maxAPIAttempts then
+                    Rayfield:Notify({
+                        Title = "คำจาก API หมดแล้ว! 🔄",
+                        Content = "กำลังใช้ Database แทน...",
+                        Duration = 2,
+                        Image = 4483362458,
+                    })
+                else
+                    Rayfield:Notify({
+                        Title = "คำผิด! 🔄",
+                        Content = string.format("ลองคำอื่น (%d/%d)", apiAttemptCount, maxAPIAttempts),
+                        Duration = 2,
+                        Image = 4483362458,
+                    })
+                end
+                deleteAllText()
+                task.wait(0.2)
+                local extracted = extractWordFromGame()
+                if extracted and #extracted > 0 then
+                    local newWord, newSource = findWord(extracted)
+                    if newWord and newWord ~= fullWord then
+                        autoType(extracted, newWord, true, newSource)
+                    else
+                        isProcessing = false
+                        isWaitingForOtherPlayer = true
+                        apiAttemptCount = 0
+                        usedAPIWords = {}
+                    end
+                else
+                    isProcessing = false
+                    isWaitingForOtherPlayer = true
+                    apiAttemptCount = 0
+                    usedAPIWords = {}
+                end
+            else
+                isProcessing = false
+                isWaitingForOtherPlayer = true
+                apiAttemptCount = 0
+                usedAPIWords = {}
+            end
+        else
+            isProcessing = false
+        end
+    end)
+end
+
+local function RunAutoLogic()
+    if isProcessing then return end
+    if not isDBLoaded and SearchMode == "database" then 
+        Rayfield:Notify({
+            Title = "ใจเย็น!",
+            Content = "กำลังโหลดฐานข้อมูล...",
+            Duration = 2
+        })
+        return 
+    end
+
+    isProcessing = true
+    apiAttemptCount = 0
+    usedAPIWords = {}
+
+    local extracted = extractWordFromGame()
+    if extracted and #extracted > 0 then
+        if SearchMode == "api" then
+            Rayfield:Notify({
+                Title = "กำลังค้นหา... 🌐",
+                Content = "ดึงข้อมูลจาก API",
+                Duration = 2
+            })
+            lastAPIWords = FetchWordsFromAPI(extracted)
+            if not lastAPIWords or #lastAPIWords == 0 then
+                Rayfield:Notify({
+                    Title = "API ไม่พบคำ ⚠️",
+                    Content = "กำลังใช้ Database แทน...",
+                    Duration = 2
+                })
+                SearchMode = "database"
+            end
+        end
+        local foundWord, source = findWord(extracted)
+        if foundWord then
+            autoType(extracted, foundWord, false, source)
+        else
+            Rayfield:Notify({
+                Title = "ไม่พบคำ ❌",
+                Content = string.format("ไม่มีคำที่ขึ้นต้นด้วย %s (ที่ยังไม่เคยใช้/ไม่มีคำผิด)", extracted:upper()),
+                Duration = 3
+            })
+            isProcessing = false
+        end
+    else
+        Rayfield:Notify({
+            Title = "ผิดพลาด ⚠️",
+            Content = "ไม่พบตัวอักษรบนหน้าจอ",
+            Duration = 2
+        })
+        isProcessing = false
+    end
+end
+
+--------------------------------------------------------------
+-- ERROR NOTIFICATION LISTENER
+--------------------------------------------------------------
+local function TryDetectErrorNotification()
+    local rayNotis = CoreGui:FindFirstChild("Rayfield_Notifications")
+    if not rayNotis then return end
+    for _, notif in pairs(rayNotis:GetChildren()) do
+        if notif:IsA("Frame") and notif:FindFirstChild("Title", true) and notif:FindFirstChild("Content", true) then
+            local c = notif.Content.Text
+            if (c and (c:find("คำผิด") or c:find("ไม่พบคำ") or c:find("ไม่ถูกต้อง") or c:find("ผิดพลาด"))) then
+                if not notif:FindFirstChild("_Detected") then
+                    notif._Detected = true
+                    if tick() - lastTypedOrSentWordTime < 1.2 then
+                        if lastTypedOrSentWord and (not wrongWords[lastTypedOrSentWord]) then
+                            task.wait(0.1)
+                            MarkWordAsWrong(lastTypedOrSentWord)
+                            Rayfield:Notify({
+                                Title="บันทึกคำผิด Auto",
+                                Content = "คำ: "..lastTypedOrSentWord,
+                                Duration=2
+                            })
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+task.spawn(function()
+    while true do
+        task.wait(0.15)
+        TryDetectErrorNotification()
+    end
+end)
+
+--------------------------------------------------------------
+-- AUTO PLAY MODE
+--------------------------------------------------------------
+local function StartAutoPlay()
+    if autoPlayConnection then return end
+    StartPreTurnDetection()
+    Rayfield:Notify({
+        Title = "Auto Play เริ่มทำงาน! 🤖",
+        Content = "กำลังตรวจจับรอบของคุณ...",
+        Duration = 4,
+        Image = 4483362458,
+    })
+    autoPlayConnection = RunService.Heartbeat:Connect(function()
+        if not isAutoPlayActive or isProcessing then return end
+        if not isDBLoaded and SearchMode == "database" then return end
+        local isMyTurn, _ = checkIfMyTurn()
+        if isMyTurn then
+            if isWaitingForOtherPlayer and lastDetectedPlayer == LocalPlayer.Name then
+                return
+            elseif isWaitingForOtherPlayer then
+                isWaitingForOtherPlayer = false
+            end
+            lastDetectedPlayer = LocalPlayer.Name
+            isProcessing = true
+            apiAttemptCount = 0
+            usedAPIWords = {}
+            task.wait(0.5)
+            local extracted = extractWordFromGame()
+            if extracted and #extracted > 0 then
+                if SearchMode == "api" then
+                    lastAPIWords = FetchWordsFromAPI(extracted)
+                    if not lastAPIWords or #lastAPIWords == 0 then
+                        SearchMode = "database"
+                    end
+                end
+                local foundWord, source = findWord(extracted)
+                if foundWord then
+                    autoType(extracted, foundWord, true, source)
+                else
+                    Rayfield:Notify({
+                        Title = "ไม่พบคำ ❌",
+                        Content = "บันทึกคำผิดแบบอัตโนมัติ หากพบการแจ้งเตือน",
+                        Duration = 2,
+                    })
+                    isProcessing = false
+                    isWaitingForOtherPlayer = true
+                end
+            else
+                isProcessing = false
+                isWaitingForOtherPlayer = true
+            end
+        else
+            if isWaitingForOtherPlayer then isWaitingForOtherPlayer = false end
+        end
+    end)
+end
+
+local function StopAutoPlay()
+    if autoPlayConnection then
+        autoPlayConnection:Disconnect()
+        autoPlayConnection = nil
+    end
+    StopPreTurnDetection()
+    isWaitingForOtherPlayer = false
+    lastDetectedPlayer = ""
+    Rayfield:Notify({
+        Title = "Auto Play หยุดแล้ว 🛑",
+        Content = "กลับสู่โหมดปกติ",
+        Duration = 2,
+        Image = 4483362458,
+    })
+end
+
+--------------------------------------------------------------
+-- PC EMULATOR
+--------------------------------------------------------------
+local function EnablePCEmulator()
+    if isPCEmulatorActive then return end
+    if not hookmetamethod then
+        Rayfield:Notify({
+            Title = "ผิดพลาด ⚠️",
+            Content = "Executor ไม่รองรับ hookmetamethod",
+            Duration = 4,
+        })
+        return
+    end
+    pcall(function()
+        oldMetaIndex = hookmetamethod(UserInputService, "__index", function(self, property)
+            if self == UserInputService then
+                if property == "KeyboardEnabled" or property == "MouseEnabled" then return true
+                elseif property == "TouchEnabled" then return false end
+            end
+            return oldMetaIndex(self, property)
+        end)
+        isPCEmulatorActive = true
+        Rayfield:Notify({
+            Title = "PC Emulator เปิดแล้ว 💻",
+            Content = "กดคีย์บนมือถือทำงานปกติแล้ว",
+            Duration = 4,
+            Image = 4483362458,
+        })
+    end)
+end
+
+--------------------------------------------------------------
+-- WORKSPACE SCANNER
+--------------------------------------------------------------
+local function getFullPath(obj)
+    local path = obj.Name
+    local parent = obj.Parent
+    while parent and parent ~= game do
+        path = parent.Name .. "/" .. path
+        parent = parent.Parent
+    end
+    return path
+end
+
+local interestClasses = {
+    "RemoteEvent", "RemoteFunction", "ModuleScript",
+    "Tool", "Script", "LocalScript", "Model", "Folder"
+}
+
+local function isInteresting(obj)
+    for _, class in ipairs(interestClasses) do
+        if obj:IsA(class) then
+            return true
+        end
+    end
+    return false
+end
+
+local function scanAndLogContainer(container, containerName)
+    local results = {}
+    for _, obj in ipairs(container:GetDescendants()) do
+        if isInteresting(obj) then
+            local line = string.format("[%s] %s | Class: %s | Path: %s",
+                containerName, obj.Name, obj.ClassName, getFullPath(obj))
+            table.insert(results, line)
+        end
+    end
+    return results
+end
+
+local function ScanWorkspaceAndRS()
+    if not canWriteFiles then
+        Rayfield:Notify({
+            Title = "ผิดพลาด ⚠️",
+            Content = "Executor ไม่รองรับ writefile",
+            Duration = 4,
+        })
+        return
+    end
+    
+    Rayfield:Notify({
+        Title = "กำลังสแกน... 🔍",
+        Content = "กำลังวิเคราะห์ Workspace + ReplicatedStorage",
+        Duration = 3,
+    })
+    
+    local containers = {
+        {name = "Workspace", object = workspace},
+        {name = "ReplicatedStorage", object = ReplicatedStorage}
+    }
+    
+    local logData = {}
+    
+    for _, item in ipairs(containers) do
+        local containerName = item.name
+        local container = item.object
+        if container then
+            local result = scanAndLogContainer(container, containerName)
+            for _, line in ipairs(result) do
+                table.insert(logData, line)
+            end
+        end
+    end
+    
+    local filename = "workspace_and_rs_log.txt"
+    local success = pcall(function()
+        writefile(filename, table.concat(logData, "\n"))
+    end)
+    
+    if success then
+        Rayfield:Notify({
+            Title = "สแกนสำเร็จ! ✅",
+            Content = string.format("บันทึก %d รายการที่: %s", #logData, filename),
+            Duration = 5,
+            Image = 4483362458,
+        })
+    else
+        Rayfield:Notify({
+            Title = "ผิดพลาด ❌",
+            Content = "ไม่สามารถบันทึกไฟล์ได้",
+            Duration = 3,
+        })
+    end
+end
+
+--------------------------------------------------------------
+-- LIQUID BUTTON FLOAT (undo wrong word)
+--------------------------------------------------------------
+local UndoButtonGui = Instance.new("ScreenGui",CoreGui)
+UndoButtonGui.ResetOnSpawn = false
+local UndoLiquidButton = Instance.new("TextButton")
+local UndoButtonStroke, UndoButtonCorner, UndoButtonGradient = Instance.new("UIStroke"), Instance.new("UICorner"), Instance.new("UIGradient")
+UndoLiquidButton.Name = "UndoWrongLiquidBtn"
+UndoLiquidButton.Size = UDim2.fromOffset(60, 60)
+UndoLiquidButton.Position = UDim2.fromScale(0.7, 0.6)
+UndoLiquidButton.BackgroundColor3 = Color3.fromRGB(20, 20, 30)
+UndoLiquidButton.BackgroundTransparency = 0.15
+UndoLiquidButton.Text = "UNDO"
+UndoLiquidButton.TextSize = 20
+UndoLiquidButton.Font = Enum.Font.GothamBlack
+UndoLiquidButton.AutoButtonColor = false
+UndoLiquidButton.Visible = UserConfig.UndoLiquidBtnToggle or false
+UndoLiquidButton.Parent = UndoButtonGui
+UndoButtonCorner.CornerRadius = UDim.new(1, 0) UndoButtonCorner.Parent = UndoLiquidButton
+UndoButtonStroke.Thickness = 3 UndoButtonStroke.Transparency = 0 UndoButtonStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border UndoButtonStroke.Parent = UndoLiquidButton
+UndoButtonGradient.Rotation = 60 UndoButtonGradient.Color = ColorSequence.new{ColorSequenceKeypoint.new(0, Color3.fromRGB(200,200,255)), ColorSequenceKeypoint.new(1, Color3.fromRGB(120,120,180))}
+UndoButtonGradient.Transparency = NumberSequence.new{NumberSequenceKeypoint.new(0,0.5), NumberSequenceKeypoint.new(0.5,0.8), NumberSequenceKeypoint.new(1,0.2)}
+UndoButtonGradient.Parent = UndoLiquidButton
+
+task.spawn(function()
+    local hue = 0
+    while UndoLiquidButton.Parent do
+        hue = (hue + 0.011) % 1
+        local color = Color3.fromHSV(hue, 0.5, 1)
+        UndoButtonStroke.Color = color
+        UndoLiquidButton.TextColor3 = color
+        task.wait(0.025)
+    end
+end)
+
+local undoDragging, undoDragInput, undoDragStart, undoStartPos
+local function undoUpdate(input)
+    local delta = input.Position - undoDragStart
+    UndoLiquidButton.Position = UDim2.new(undoStartPos.X.Scale, undoStartPos.X.Offset + delta.X, undoStartPos.Y.Scale, undoStartPos.Y.Offset + delta.Y)
+end
+
+UndoLiquidButton.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        undoDragging = true
+        undoDragStart = input.Position
+        undoStartPos = UndoLiquidButton.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then undoDragging = false end
+        end)
+    end
+end)
+
+UndoLiquidButton.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+        undoDragInput = input
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if input == undoDragInput and undoDragging then undoUpdate(input) end
+end)
+
+UndoLiquidButton.MouseButton1Click:Connect(function()
+    TweenService:Create(UndoLiquidButton, TweenInfo.new(0.1), {Size = UDim2.fromOffset(45,45)}):Play()
+    task.wait(0.1)
+    TweenService:Create(UndoLiquidButton, TweenInfo.new(0.1), {Size = UDim2.fromOffset(60,60)}):Play()
+    UndoLastWrongWord()
+end)
+
+--------------------------------------------------------------
+-- MOBILE BUTTON
+--------------------------------------------------------------
+local MobileGui = Instance.new("ScreenGui",CoreGui)
+MobileGui.ResetOnSpawn = false
+local MobileButtonFrame = Instance.new("TextButton")
+local ButtonStroke, ButtonCorner, ButtonGradient = Instance.new("UIStroke"), Instance.new("UICorner"), Instance.new("UIGradient")
+MobileButtonFrame.Name = "LiquidButton"
+MobileButtonFrame.Size = UDim2.fromOffset(60, 60)
+MobileButtonFrame.Position = UDim2.fromScale(0.8, 0.6)
+MobileButtonFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+MobileButtonFrame.BackgroundTransparency = 0.2
+MobileButtonFrame.Text = "🚀"
+MobileButtonFrame.TextSize = 30
+MobileButtonFrame.AutoButtonColor = false
+MobileButtonFrame.Visible = UserConfig.MobileBtnToggle or false
+MobileButtonFrame.Parent = MobileGui
+ButtonCorner.CornerRadius = UDim.new(1, 0) ButtonCorner.Parent = MobileButtonFrame
+ButtonStroke.Thickness = 3 ButtonStroke.Transparency = 0 ButtonStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border ButtonStroke.Parent = MobileButtonFrame
+ButtonGradient.Rotation = 45 ButtonGradient.Color = ColorSequence.new{ColorSequenceKeypoint.new(0, Color3.fromRGB(255,255,255)), ColorSequenceKeypoint.new(1, Color3.fromRGB(150,150,150))} ButtonGradient.Transparency = NumberSequence.new{NumberSequenceKeypoint.new(0,0.5), NumberSequenceKeypoint.new(0.5,0.8), NumberSequenceKeypoint.new(1,0.5)} ButtonGradient.Parent = MobileButtonFrame
+
+task.spawn(function()
+    local hue = 0
+    while MobileButtonFrame.Parent do
+        hue = (hue + 0.01) % 1
+        local color = Color3.fromHSV(hue, 1, 1)
+        ButtonStroke.Color = color
+        MobileButtonFrame.TextColor3 = color
+        task.wait(0.03)
+    end
+end)
+
+local dragging, dragInput, dragStart, startPos
+local function update(input)
+    local delta = input.Position - dragStart
+    MobileButtonFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+end
+
+MobileButtonFrame.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = MobileButtonFrame.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then dragging = false end
+        end)
+    end
+end)
+
+MobileButtonFrame.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+        dragInput = input
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if input == dragInput and dragging then update(input) end
+end)
+
+MobileButtonFrame.MouseButton1Click:Connect(function()
+    TweenService:Create(MobileButtonFrame, TweenInfo.new(0.1), {Size = UDim2.fromOffset(50,50)}):Play()
+    task.wait(0.1)
+    TweenService:Create(MobileButtonFrame, TweenInfo.new(0.1), {Size = UDim2.fromOffset(60,60)}):Play()
+    RunAutoLogic()
+end)
+
+--------------------------------------------------------------
+-- LIQUID GLASS UI: API WORDS
+--------------------------------------------------------------
+local function CreateApiWordListGui()
+    if apiWordListGui and apiWordListGui.Parent then return end
+    apiWordListGui = Instance.new("ScreenGui",CoreGui)
+    apiWordListGui.Name = "ApiWordListLiquidGlass"
+    apiWordListGui.ResetOnSpawn = false
+
+    local frame = Instance.new("Frame", apiWordListGui)
+    frame.Name = "ApiListFrame"
+    frame.Size = UDim2.fromOffset(220, 320)
+    frame.Position = UDim2.fromScale(0.02, 0.7)
+    frame.BackgroundColor3 = Color3.fromRGB(25,25,35)
+    frame.BackgroundTransparency = 0.11
+    frame.BorderSizePixel = 0
+    local glassCorner = Instance.new("UICorner", frame)
+    glassCorner.CornerRadius = UDim.new(0.21, 0)
+    local stroke = Instance.new("UIStroke", frame)
+    stroke.Color = Color3.fromRGB(92, 150, 255)
+    stroke.Thickness = 2
+    stroke.Transparency = 0.08
+    local grad = Instance.new("UIGradient", frame)
+    grad.Rotation = 90
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Parent = frame
+    scroll.Name = "APIWordScroll"
+    scroll.Position = UDim2.fromScale(0, 0.12)
+    scroll.Size = UDim2.fromScale(1, 0.88)
+    scroll.BackgroundTransparency = 1
+    scroll.ScrollBarThickness = 6
+    scroll.CanvasSize = UDim2.fromOffset(0,320)
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.BorderSizePixel = 0
+    glassCorner:Clone().Parent = scroll
+
+    local title = Instance.new("TextLabel", frame)
+    title.Text = "API Words"
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 18
+    title.TextColor3 = Color3.fromRGB(110,190,255)
+    title.BackgroundTransparency = 1
+    title.Position = UDim2.fromScale(0.04,0.0)
+    title.Size = UDim2.fromScale(0.6,0.11)
+    title.TextXAlignment = Enum.TextXAlignment.Left
+
+    local countLab = Instance.new("TextLabel", frame)
+    countLab.Name = "ApiListCountLbl"
+    countLab.Font = Enum.Font.GothamBold
+    countLab.TextSize = 15
+    countLab.TextColor3 = Color3.fromRGB(160,190,255)
+    countLab.Position = UDim2.fromScale(0.58,0.015)
+    countLab.Size = UDim2.fromScale(0.41,0.09)
+    countLab.BackgroundTransparency = 1
+    countLab.Text = "0 คำ"
+    countLab.TextXAlignment = Enum.TextXAlignment.Right
+
+    local draggingList, dragInputList, dragStartList, startPosList
+    frame.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            draggingList = true
+            dragStartList = input.Position
+            startPosList = frame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then draggingList = false end
+            end)
+        end
+    end)
+    frame.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInputList = input
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if input == dragInputList and draggingList then
+            local delta = input.Position - dragStartList
+            frame.Position = UDim2.new(startPosList.X.Scale, startPosList.X.Offset + delta.X, startPosList.Y.Scale, startPosList.Y.Offset + delta.Y)
+        end
+    end)
+end
+
+function UpdateApiWordListGui(words)
+    if not showApiWordList then if apiWordListGui then apiWordListGui.Enabled = false end return end
+    if not apiWordListGui or not apiWordListGui.Parent then CreateApiWordListGui() end
+    apiWordListGui.Enabled = true
+    local frame = apiWordListGui:FindFirstChild("ApiListFrame")
+    if not frame then return end
+    local scroll = frame:FindFirstChild("APIWordScroll")
+    if not scroll then return end
+    for _, child in pairs(scroll:GetChildren()) do
+        if child:IsA("TextLabel") then child:Destroy() end
+    end
+    local n = math.min(#words, wrongWordMaxShow)
+    for i=1, n do
+        local word = words[i]
+        local lbl = Instance.new("TextLabel", scroll)
+        lbl.Text = tostring(word)
+        lbl.Font = Enum.Font.GothamSemibold
+        lbl.Size = UDim2.new(1, -10, 0, 28)
+        lbl.Position = UDim2.new(0, 5, 0, 30*(i-1))
+        lbl.TextSize = 17
+        lbl.BackgroundTransparency = 1
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.TextColor3 = (IsWordWrong(word) and Color3.fromRGB(255,100,120)) or Color3.fromRGB(200,230,255)
+        lbl.LayoutOrder = i
+    end
+    local countLab = frame:FindFirstChild("ApiListCountLbl")
+    if countLab then
+        countLab.Text = ("API: "..#words.." คำ")
+    end
+end
+
+--------------------------------------------------------------
+-- LIQUID GLASS UI: WRONG WORDS
+--------------------------------------------------------------
+local function CreateWrongWordListGui()
+    if wrongWordListGui and wrongWordListGui.Parent then return end
+    wrongWordListGui = Instance.new("ScreenGui", CoreGui)
+    wrongWordListGui.Name = "WrongWordListLiquidGlass"
+    wrongWordListGui.ResetOnSpawn = false
+
+    local frame = Instance.new("Frame", wrongWordListGui)
+    frame.Name = "WrongListFrame"
+    frame.Size = UDim2.fromOffset(190, 280)
+    frame.Position = UDim2.fromScale(0.17, 0.7)
+    frame.BackgroundColor3 = Color3.fromRGB(40,20,25)
+    frame.BackgroundTransparency = 0.12
+    frame.BorderSizePixel = 0
+    local glassCorner = Instance.new("UICorner", frame)
+    glassCorner.CornerRadius = UDim.new(0.18, 0)
+    local stroke = Instance.new("UIStroke", frame)
+    stroke.Color = Color3.fromRGB(220, 88, 120)
+    stroke.Thickness = 2
+    stroke.Transparency = 0.03
+    local grad = Instance.new("UIGradient", frame)
+    grad.Rotation = 75
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Parent = frame
+    scroll.Name = "WrongWordScroll"
+    scroll.Position = UDim2.fromScale(0, 0.16)
+    scroll.Size = UDim2.fromScale(1, 0.84)
+    scroll.BackgroundTransparency = 1
+    scroll.ScrollBarThickness = 6
+    scroll.CanvasSize = UDim2.fromOffset(0,280)
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.BorderSizePixel = 0
+    glassCorner:Clone().Parent = scroll
+
+    local title = Instance.new("TextLabel", frame)
+    title.Text = "Wrong Words"
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 16
+    title.TextColor3 = Color3.fromRGB(255,117,180)
+    title.BackgroundTransparency = 1
+    title.Position = UDim2.fromScale(0.04,0.0)
+    title.Size = UDim2.fromScale(0.7,0.13)
+    title.TextXAlignment = Enum.TextXAlignment.Left
+
+    local countLab = Instance.new("TextLabel", frame)
+    countLab.Name = "WrongListCountLbl"
+    countLab.Font = Enum.Font.GothamBold
+    countLab.TextSize = 14
+    countLab.TextColor3 = Color3.fromRGB(240,154,199)
+    countLab.Position = UDim2.fromScale(0.48,0.01)
+    countLab.Size = UDim2.fromScale(0.51,0.13)
+    countLab.BackgroundTransparency = 1
+    countLab.Text = "0 คำ"
+    countLab.TextXAlignment = Enum.TextXAlignment.Right
+
+    local draggingList, dragInputList, dragStartList, startPosList
+    frame.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            draggingList = true
+            dragStartList = input.Position
+            startPosList = frame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then draggingList = false end
+            end)
+        end
+    end)
+    frame.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInputList = input
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if input == dragInputList and draggingList then
+            local delta = input.Position - dragStartList
+            frame.Position = UDim2.new(startPosList.X.Scale, startPosList.X.Offset + delta.X, startPosList.Y.Scale, startPosList.Y.Offset + delta.Y)
+        end
+    end)
+end
+
+function UpdateWrongWordListGui()
+    if not showWrongWordList then if wrongWordListGui then wrongWordListGui.Enabled = false end return end
+    if not wrongWordListGui or not wrongWordListGui.Parent then
+        CreateWrongWordListGui()
+    end
+    wrongWordListGui.Enabled = true
+    local frame = wrongWordListGui:FindFirstChild("WrongListFrame")
+    if not frame then return end
+    local scroll = frame:FindFirstChild("WrongWordScroll")
+    if not scroll then return end
+    for _, child in pairs(scroll:GetChildren()) do
+        if child:IsA("TextLabel") then child:Destroy() end
+    end
+    local wrong = {}
+    for w in pairs(wrongWords) do table.insert(wrong, w) end
+    table.sort(wrong, function(a,b) return a < b end)
+    local n = math.min(#wrong, wrongWordMaxShow)
+    for i=1, n do
+        local word = wrong[i]
+        local lbl = Instance.new("TextLabel", scroll)
+        lbl.Text = tostring(word)
+        lbl.Font = Enum.Font.GothamSemibold
+        lbl.Size = UDim2.new(1, -10, 0, 26)
+        lbl.Position = UDim2.new(0, 5, 0, 26*(i-1))
+        lbl.TextSize = 16
+        lbl.BackgroundTransparency = 1
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.TextColor3 = Color3.fromRGB(255,130,140)
+        lbl.LayoutOrder = i
+    end
+    local countLab = frame:FindFirstChild("WrongListCountLbl")
+    if countLab then
+        countLab.Text = ("ผิด: "..#wrong.." คำ")
+    end
+end
+
+--------------------------------------------------------------
+-- RAYFIELD UI
+--------------------------------------------------------------
+local Window = Rayfield:CreateWindow({
+    Name = "999ตัวตึง | Ultimate Word Solver V4 Enhanced",
+    LoadingTitle = "กำลังโหลดความตึง...",
+    LoadingSubtitle = "by 999ตัวตึง (Fixed Version)",
+    ConfigurationSaving = {Enabled = true, FolderName = "999SolverConfig", FileName = "Manager"},
+    Discord = {Enabled = false},
+    KeySystem = false,
+})
+
+local MainTab = Window:CreateTab("หน้าหลัก",4483362458)
+local SettingsTab = Window:CreateTab("ตั้งค่า",4483362458)
+local ToolsTab = Window:CreateTab("เครื่องมือ",4483362458)
+
+MainTab:CreateSection("เลือกโหมดค้นหา")
+MainTab:CreateDropdown({
+    Name = "🔍 วิธีหาคำศัพท์",
+    Options = {"API Mode (Datamuse - 3 คำ)", "Database Mode (ฐานข้อมูล)"},
+    CurrentOption = {SearchMode == "api" and "API Mode (Datamuse - 3 คำ)" or "Database Mode (ฐานข้อมูล)"},
+    MultipleOptions = false,
+    Flag = "SearchModeDropdown",
+    Callback = function(Option)
+        if Option[1] == "API Mode (Datamuse - 3 คำ)" then
+            SearchMode = "api"
+            UserConfig.SearchMode = "api"
+        else
+            SearchMode = "database"
+            UserConfig.SearchMode = "database"
+        end
+        SaveUserConfig()
+    end,
+})
+
+MainTab:CreateParagraph({
+    Title = "💡 คำอธิบายโหมด",
+    Content = "API Mode: ดึง 3 คำจาก Server, ลองทีละคำ, หมดไป Database\nDatabase Mode: ใช้ฐานข้อมูลท้องถิ่น (รวดเร็ว)\n⭐ ระบบป้องกันคำซ้ำ+คำผิด: จะไม่ใช้คำเดิมหรือคำผิดซ้ำจนกว่าจะกดรีเซ็ต"
+})
+
+MainTab:CreateSection("API MODE ขั้นเทพ")
+MainTab:CreateToggle({
+    Name = "เลือกเสมอคำที่สั้นที่สุด API (Least Pick) ✅ FIXED",
+    CurrentValue = apiLeastPickMode,
+    Flag = "APILeastPickToggle",
+    Callback = function(val)
+        apiLeastPickMode = val
+        UserConfig.apiLeastPickMode = val
+        SaveUserConfig()
+        Rayfield:Notify({
+            Title = "API Least Pick",
+            Content = val and "เปิด: เลือกคำสั้นสุด" or "ปิด: เลือกคำแรก",
+            Duration = 2,
+        })
+    end
+})
+
+MainTab:CreateInput({
+    Name = "กำหนดความยาวขั้นต่ำ (Min Length) สำหรับ Least Pick",
+    PlaceholderText = tostring(UserConfig.apiLeastPickMinLen or 0),
+    Callback = function(txt)
+        apiLeastPickMinLen = tonumber(txt) or 0
+        UserConfig.apiLeastPickMinLen = apiLeastPickMinLen
+        SaveUserConfig()
+        Rayfield:Notify({
+            Title = "Min Length",
+            Content = "ตั้งค่า: "..apiLeastPickMinLen.." ตัวอักษร",
+            Duration = 2,
+        })
+    end
+})
+
+MainTab:CreateSection("ระบบออโต้")
+MainTab:CreateButton({
+    Name = "🚀 กดเพื่อหาคำ (Run Once)",
+    Callback = RunAutoLogic
+})
+
+MainTab:CreateToggle({
+    Name = "🤖 Auto Play Mode (เล่นอัตโนมัติทั้งเกม / เก็บคำผิดเข้า Delta Workspace)",
+    CurrentValue = false,
+    Flag = "AutoPlayToggle",
+    Callback = function(v)
+        isAutoPlayActive = v
+        if v then StartAutoPlay() else StopAutoPlay() end
+    end,
+})
+
+MainTab:CreateToggle({
+    Name = "📱 ปุ่มมือถือ (Liquid RGB Button)",
+    CurrentValue = UserConfig.MobileBtnToggle,
+    Flag = "MobileBtnToggle",
+    Callback = function(v)
+        MobileButtonFrame.Visible=v
+        UserConfig.MobileBtnToggle=v
+        SaveUserConfig()
+    end,
+})
+
+MainTab:CreateToggle({
+    Name = "🧊 ปุ่ม UndoWrong (Liquid glass)",
+    CurrentValue = UserConfig.UndoLiquidBtnToggle,
+    Flag = "UndoLiquidBtnToggle",
+    Callback = function(v)
+        UndoLiquidButton.Visible=v
+        UserConfig.UndoLiquidBtnToggle=v
+        SaveUserConfig()
+    end,
+})
+
+MainTab:CreateToggle({
+    Name = "🧊 API List UI (Liquid glass)",
+    CurrentValue = UserConfig.ApiWordListUIToggle,
+    Flag = "ApiWordListUIToggle",
+    Callback = function(v)
+        showApiWordList = v
+        UserConfig.ApiWordListUIToggle = v
+        SaveUserConfig()
+        if v then UpdateApiWordListGui(lastAPIWords)
+        elseif apiWordListGui then apiWordListGui.Enabled = false end
+    end
+})
+
+MainTab:CreateToggle({
+    Name = "🧊 Wrong List UI (Liquid glass) ✅ FIXED",
+    CurrentValue = UserConfig.WrongWordListUIToggle,
+    Flag = "WrongWordListUIToggle",
+    Callback = function(v)
+        showWrongWordList = v
+        UserConfig.WrongWordListUIToggle = v
+        SaveUserConfig()
+        if v then UpdateWrongWordListGui()
+        elseif wrongWordListGui then wrongWordListGui.Enabled = false end
+    end
+})
+
+MainTab:CreateToggle({
+    Name = "💻 PC Emulator (จำเป็นสำหรับมือถือ)",
+    CurrentValue = UserConfig.PCEmulatorToggle,
+    Flag = "PCEmulatorToggle",
+    Callback = function(v)
+        UserConfig.PCEmulatorToggle=v
+        SaveUserConfig()
+        if v then EnablePCEmulator() end
+    end,
+})
+
+MainTab:CreateSection("🔄 ระบบป้องกันคำซ้ำ+คำผิด ✅ FIXED")
+MainTab:CreateButton({
+    Name = "🔄 รีเซ็ตประวัติคำที่ใช้",
+    Callback = function() ResetUsedWords() end,
+})
+
+MainTab:CreateButton({
+    Name = "📊 ดูจำนวนคำที่ใช้แล้ว",
+    Callback = function()
+        Rayfield:Notify({
+            Title = "📊 สถิติการใช้คำ",
+            Content = string.format("ใช้ไปแล้ว: %d คำ\n✨ ระบบป้องกันคำซ้ำ+คำผิดทำงาน\nคำผิด: %d คำ\n🔍 ตรวจจับคำล่วงหน้า 0.4 วินาที", GetUsedWordsCount(), GetWrongWordsCount()),
+            Duration = 4,
+            Image = 4483362458,
+        })
+    end,
+})
+
+MainTab:CreateButton({
+    Name = "🔄 รีโหลดข้อมูลคำผิดจาก workspace",
+    Callback = function()
+        LoadWrongWordsFromWorkspace()
+        Rayfield:Notify({
+            Title = "Reload WrongWords",
+            Content = "โหลดคำผิดจาก workspace สำเร็จ",
+            Duration = 3,
+        })
+    end,
+})
+
+MainTab:CreateParagraph({
+    Title = "ℹ️ ระบบป้องกันคำซ้ำ+คำผิด",
+    Content = "• ระบบจะจดจำคำทุกคำที่เคยใช้\n• ไม่ดึงคำซ้ำและไม่ดึงคำที่บันทึกว่าผิดจาก API/Database\n• ตรวจจับคำก่อนเปลี่ยนเทิร์น 0.4 วินาที\n• กดรีเซ็ตเพื่อล้างประวัติ\n• คำผิดจะถูกเก็บใน Workspace (delta executor)"
+})
+
+SettingsTab:CreateSection("ตั้งค่าการพิมพ์")
+SettingsTab:CreateSlider({
+    Name = "ความเร็วในการพิมพ์ (วินาที)",
+    Range = {0.01, 0.5},
+    Increment = 0.01,
+    Suffix = "s",
+    CurrentValue = baseTypeSpeed,
+    Flag = "SpeedSlider",
+    Callback = function(v)
+        baseTypeSpeed = v
+        UserConfig.baseTypeSpeed = v
+        SaveUserConfig()
+    end,
+})
+
+SettingsTab:CreateSlider({
+    Name = "ความเร็วในการลบคำ (วินาที)",
+    Range = {0.01, 0.2},
+    Increment = 0.01,
+    Suffix = "s",
+    CurrentValue = deleteSpeed,
+    Flag = "DeleteSpeedSlider",
+    Callback = function(v)
+        deleteSpeed = v
+        UserConfig.deleteSpeed = v
+        SaveUserConfig()
+    end,
+})
+
+SettingsTab:CreateInput({
+    Name = "ความยาวคำสูงสุด",
+    PlaceholderText = tostring(maxLength or 12),
+    Callback = function(t)
+        maxLength = tonumber(t) or 12
+        UserConfig.maxLength = maxLength
+        SaveUserConfig()
+    end,
+})
+
+SettingsTab:CreateSection("ระบบเสริม")
+SettingsTab:CreateToggle({
+    Name = "🛡️ Anti-Idle (กันหลุด - คลิ๊กซ้าย)",
+    CurrentValue = UserConfig.AntiIdle,
+    Flag = "AntiIdle",
+    Callback = function(Value)
+        isAntiIdleActive = Value
+        UserConfig.AntiIdle = Value
+        SaveUserConfig()
+        if Value then
+            Rayfield:Notify({
+                Title = "Anti-Idle",
+                Content = "เปิดใช้งานแล้ว (ใช้คลิ๊กซ้าย)",
+                Duration = 3
+            })
+            antiIdleHeartbeat = RunService.Heartbeat:Connect(function()
+                if not isAntiIdleActive then return end
+                if math.random() < 0.005 then
+                    pcall(function()
+                        VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 1)
+                        task.wait(0.025)
+                        VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 1)
+                    end)
+                end
+            end)
+        else
+            Rayfield:Notify({
+                Title = "Anti-Idle",
+                Content = "ปิดใช้งานแล้ว",
+                Duration = 2
+            })
+            if antiIdleHeartbeat then
+                antiIdleHeartbeat:Disconnect()
+                antiIdleHeartbeat = nil
+            end
+        end
+    end,
+})
+
+SettingsTab:CreateButton({
+    Name = "❌ ปิดสคริปต์ (Unload)",
+    Callback = function()
+        if autoPlayConnection then autoPlayConnection:Disconnect() end
+        if antiIdleHeartbeat then antiIdleHeartbeat:Disconnect() end
+        if preDetectionConnection then preDetectionConnection:Disconnect() end
+        if MobileGui then MobileGui:Destroy() end
+        if UndoButtonGui then UndoButtonGui:Destroy() end
+        if apiWordListGui then apiWordListGui:Destroy() end
+        if wrongWordListGui then wrongWordListGui:Destroy() end
+        Rayfield:Destroy()
+    end,
+})
+
+--------------------------------------------------------------
+-- TOOLS TAB
+--------------------------------------------------------------
+ToolsTab:CreateSection("🔧 เครื่องมือพิเศษ")
+
+ToolsTab:CreateButton({
+    Name = "🔍 สแกน Workspace + ReplicatedStorage",
+    Callback = ScanWorkspaceAndRS
+})
+
+ToolsTab:CreateParagraph({
+    Title = "ℹ️ เกี่ยวกับเครื่องมือสแกน",
+    Content = "เครื่องมือนี้จะสแกนและบันทึกข้อมูลจาก:\n• Workspace\n• ReplicatedStorage\n\nข้อมูลที่บันทึก:\n• RemoteEvent, RemoteFunction\n• ModuleScript, Script, LocalScript\n• Tool, Model, Folder\n\nไฟล์จะถูกบันทึกที่: workspace_and_rs_log.txt"
+})
+
+ToolsTab:CreateSection("ℹ️ สถานะระบบไฟล์")
+
+local fileStatusText = "❌ ไม่รองรับ"
+if canWriteFiles and canReadFiles then
+    fileStatusText = "✅ รองรับเต็มรูปแบบ"
+elseif canWriteFiles then
+    fileStatusText = "⚠️ เขียนได้ แต่อ่านไม่ได้"
+elseif canReadFiles then
+    fileStatusText = "⚠️ อ่านได้ แต่เขียนไม่ได้"
+end
+
+ToolsTab:CreateParagraph({
+    Title = "📁 สถานะระบบไฟล์",
+    Content = string.format([[
+writefile: %s
+readfile: %s
+
+สถานะ: %s
+
+หมายเหตุ: ถ้า Executor ไม่รองรับ writefile/readfile ระบบจะทำงานแบบไม่บันทึกไฟล์]], 
+        canWriteFiles and "✅ รองรับ" or "❌ ไม่รองรับ",
+        canReadFiles and "✅ รองรับ" or "❌ ไม่รองรับ",
+        fileStatusText)
+})
+
+--------------------------------------------------------------
+-- LOAD DATABASE
+--------------------------------------------------------------
+task.spawn(function()
+    Rayfield:Notify({
+        Title = "Database",
+        Content = "กำลังดาวน์โหลดคำศัพท์...",
+        Duration = 3
+    })
+    local success, result = pcall(game.HttpGet, game, "https://raw.githubusercontent.com/try89578-gif/789/refs/heads/main/500k.txt")
+    if success then
+        for word in result:gmatch("[a-zA-Z]+") do
+            if #word >= 3 and #word <= 20 then
+                table.insert(WordDatabase, word:lower())
+            end
+        end
+        isDBLoaded = true
+        Rayfield:Notify({
+            Title = "พร้อมใช้งาน! ✅",
+            Content = "โหลดคำศัพท์ " .. #WordDatabase .. " คำ",
+            Duration = 4
+        })
+    else
+        local backup = {"apple","banana","cat","dog","umbrella","house","water","table","chair","book"}
+        for _, w in ipairs(backup) do table.insert(WordDatabase, w) end
+        isDBLoaded = true
+        Rayfield:Notify({
+            Title = "แจ้งเตือน ⚠️",
+            Content = "ใช้ Database สำรอง (ไม่มีเน็ต)",
+            Duration = 4
+        })
+    end
+end)
+
+--------------------------------------------------------------
+-- MOBILE DETECTION
+--------------------------------------------------------------
+task.spawn(function()
+    task.wait(3)
+    if UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled then
+        Rayfield:Notify({
+            Title = "ตรวจพบมือถือ 📱",
+            Content = "แนะนำเปิด 'PC Emulator' เพื่อให้สคริปต์กดคีย์ได้ปกติ",
+            Duration = 6,
+            Image = 4483362458,
+        })
+    end
+end)
+
+--------------------------------------------------------------
+-- STARTUP MESSAGE
+--------------------------------------------------------------
+Rayfield:Notify({
+    Title = "999ตัวตึง V4 Enhanced ✅",
+    Content = "โหลดสำเร็จ! ระบบพร้อมใช้งาน\n✅ API Least Pick: FIXED\n✅ Wrong Word Detection: FIXED\n✅ File System: " .. (canWriteFiles and "OK" or "Fallback Mode"),
+    Duration = 5,
+    Image = 4483362458,
+})
+
+print("========================================")
+print("999ตัวตึง | ULTIMATE V4 ENHANCED - LOADED")
+print("✅ API Least Pick Mode: FIXED")
+print("✅ Wrong Word System: FIXED")
+print("✅ File Write: " .. (canWriteFiles and "OK" or "NOT SUPPORTED"))
+print("✅ File Read: " .. (canReadFiles and "OK" or "NOT SUPPORTED"))
+print("========================================")
